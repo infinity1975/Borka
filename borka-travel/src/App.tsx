@@ -1,10 +1,12 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Dispatch, SetStateAction } from 'react';
 import { FilterSidebar } from './components/FilterSidebar';
 import { FlightCard } from './components/FlightCard';
 import { Hero } from './components/Hero';
 import { ResultsHeader, type ViewMode } from './components/ResultsHeader';
 import { SearchBar } from './components/SearchBar';
 import { FLIGHTS } from './data/flights';
+import { ApiError, isLiveSearchable, searchFlights } from './lib/api';
 import {
   applyFilters,
   formatDuration,
@@ -14,6 +16,14 @@ import {
   sortFlights,
 } from './lib/search';
 import type { Filters, Flight, SortKey } from './types';
+
+type DataSource = 'mock' | 'amadeus';
+
+type LiveState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'success'; flights: Flight[]; warnings?: string[] }
+  | { status: 'error'; message: string };
 
 const GlobeView = lazy(() =>
   import('./components/GlobeView').then((m) => ({ default: m.GlobeView })),
@@ -43,32 +53,88 @@ function defaultFilters(): Filters {
 }
 
 export default function App() {
-  const [filters, setFilters] = useState<Filters>(defaultFilters);
-  const [sort, setSort] = useState<SortKey>('best');
+  const [filters, setFiltersInternal] = useState<Filters>(defaultFilters);
+  const [sort, setSortInternal] = useState<SortKey>('best');
   const [page, setPage] = useState(1);
   const [searched, setSearched] = useState(false);
   const [view, setView] = useState<ViewMode>('list');
   const [selectedFlightId, setSelectedFlightId] = useState<string | null>(null);
+  const [live, setLive] = useState<LiveState>({ status: 'idle' });
+  const liveAbort = useRef<AbortController | null>(null);
 
-  // Whenever the filter bar's primary inputs change, reset pagination.
-  useEffect(() => {
+  // Wrap the setters so any filter / sort change resets pagination — avoids
+  // the setState-in-effect anti-pattern.
+  const setFilters: Dispatch<SetStateAction<Filters>> = useCallback((next) => {
+    setFiltersInternal(next);
     setPage(1);
-  }, [filters, sort]);
+  }, []);
+  const setSort: Dispatch<SetStateAction<SortKey>> = useCallback((next) => {
+    setSortInternal(next);
+    setPage(1);
+  }, []);
+
+  const handleSearch = useCallback(() => {
+    setSearched(true);
+    if (!isLiveSearchable(filters)) {
+      setLive({ status: 'idle' });
+      return;
+    }
+    liveAbort.current?.abort();
+    const controller = new AbortController();
+    liveAbort.current = controller;
+    setLive({ status: 'loading' });
+    searchFlights(filters, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setLive({ status: 'success', flights: res.flights, warnings: res.errors });
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        const message =
+          err instanceof ApiError || err instanceof Error
+            ? err.message
+            : 'Unknown error contacting flight search.';
+        setLive({ status: 'error', message });
+      });
+  }, [filters]);
+
+  useEffect(() => {
+    return () => liveAbort.current?.abort();
+  }, []);
+
+  const dataset: Flight[] =
+    live.status === 'success' && live.flights.length > 0 ? live.flights : FLIGHTS;
+  const dataSource: DataSource = live.status === 'success' && live.flights.length > 0 ? 'amadeus' : 'mock';
 
   const priceBounds = useMemo(() => {
-    const all = FLIGHTS.map((f) => f.priceUSD);
+    const all = dataset.map((f) => f.priceUSD);
     return { min: Math.min(...all), max: Math.max(...all) };
-  }, []);
+  }, [dataset]);
 
   const durationBounds = useMemo(() => {
-    const all = FLIGHTS.map((f) => f.durationMinutes);
+    const all = dataset.map((f) => f.durationMinutes);
     return { min: Math.min(...all), max: Math.max(...all) };
-  }, []);
+  }, [dataset]);
 
   const results = useMemo(() => {
-    const filtered = applyFilters(FLIGHTS, filters);
-    return sortFlights(filtered, sort);
-  }, [filters, sort]);
+    // When we have live Amadeus results, the upstream API already filtered by
+    // origin/destination/date/cabin — so skip those local filters (which would
+    // otherwise reject everything when origin/dest airports aren't in our
+    // hard-coded AIRPORTS list). All other filters still apply.
+    const base =
+      dataSource === 'amadeus'
+        ? applyFilters(dataset, {
+            ...filters,
+            origin: null,
+            destinations: [],
+            countries: [],
+            startDate: null,
+            endDate: null,
+            cabins: [],
+          })
+        : applyFilters(dataset, filters);
+    return sortFlights(base, sort);
+  }, [dataset, dataSource, filters, sort]);
 
   const visible = results.slice(0, page * PAGE_SIZE);
   const hasMore = visible.length < results.length;
@@ -84,21 +150,22 @@ export default function App() {
     <div className="min-h-screen flex flex-col">
       <Hero />
 
-      <SearchBar
-        filters={filters}
-        onChange={setFilters}
-        onSearch={() => setSearched(true)}
-      />
+      <SearchBar filters={filters} onChange={setFilters} onSearch={handleSearch} />
 
       <main className="mx-auto w-full max-w-6xl px-4 pt-8 pb-16 flex-1">
-        <div className="mb-5">
-          <h2 className="text-2xl font-extrabold tracking-tight text-slate-900">
-            {filters.countries.length > 0
-              ? `Flights to ${filters.countries.join(', ')}`
-              : 'All available flights'}
-          </h2>
-          <p className="text-sm text-slate-500 mt-1">{dateLabel}</p>
+        <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-2xl font-extrabold tracking-tight text-slate-900">
+              {filters.countries.length > 0
+                ? `Flights to ${filters.countries.join(', ')}`
+                : 'All available flights'}
+            </h2>
+            <p className="text-sm text-slate-500 mt-1">{dateLabel}</p>
+          </div>
+          <DataSourceBadge source={dataSource} live={live} />
         </div>
+
+        <LiveBanner live={live} />
 
         <div className="flex flex-col lg:flex-row gap-6">
           <FilterSidebar
@@ -166,6 +233,72 @@ export default function App() {
       </footer>
     </div>
   );
+}
+
+function DataSourceBadge({ source, live }: { source: DataSource; live: LiveState }) {
+  if (live.status === 'loading') {
+    return (
+      <span className="inline-flex items-center gap-2 rounded-full bg-slate-900 text-white px-3 py-1 text-xs font-semibold">
+        <span className="h-2 w-2 rounded-full bg-white/80 animate-pulse" />
+        Searching Amadeus…
+      </span>
+    );
+  }
+  if (source === 'amadeus') {
+    return (
+      <span className="inline-flex items-center gap-2 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 px-3 py-1 text-xs font-semibold">
+        <span className="h-2 w-2 rounded-full bg-emerald-500" />
+        Live · Amadeus
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-2 rounded-full bg-amber-50 text-amber-800 border border-amber-200 px-3 py-1 text-xs font-semibold">
+      <span className="h-2 w-2 rounded-full bg-amber-500" />
+      Demo data
+    </span>
+  );
+}
+
+function LiveBanner({ live }: { live: LiveState }) {
+  if (live.status === 'error') {
+    return (
+      <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+        <span className="font-semibold">Live search failed.</span>{' '}
+        <span className="opacity-90">{live.message}</span>
+        <span className="block opacity-75 mt-1 text-xs">
+          Showing demo data instead. Check your Amadeus credentials and try again.
+        </span>
+      </div>
+    );
+  }
+  if (live.status === 'success' && live.flights.length === 0) {
+    return (
+      <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+        Amadeus returned no offers for that route. Try a different date or destination.
+        {live.warnings && live.warnings.length > 0 && (
+          <ul className="mt-1 list-disc list-inside text-xs opacity-75">
+            {live.warnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+  }
+  if (live.status === 'success' && live.warnings && live.warnings.length > 0) {
+    return (
+      <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+        <span className="font-semibold">Partial results.</span> Some destinations failed:
+        <ul className="mt-1 list-disc list-inside">
+          {live.warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      </div>
+    );
+  }
+  return null;
 }
 
 function GlobeFallback() {
